@@ -40,6 +40,7 @@ class Databases extends Action
             ->inject('getDatabasesDB')
             ->inject('queueForRealtime')
             ->inject('log')
+            ->inject('locks')
             ->callback($this->action(...));
     }
 
@@ -53,7 +54,7 @@ class Databases extends Action
      * @return void
      * @throws \Exception
      */
-    public function action(Message $message, Document $project, Database $dbForPlatform, Database $dbForProject, callable $getDatabasesDB, Realtime $queueForRealtime, Log $log): void
+    public function action(Message $message, Document $project, Database $dbForPlatform, Database $dbForProject, callable $getDatabasesDB, Realtime $queueForRealtime, Log $log, callable $locks): void
     {
         $payload = $message->getPayload();
 
@@ -90,7 +91,7 @@ class Databases extends Action
 
         $log->addTag('databaseId', $database->getId());
 
-        match (\strval($type)) {
+        $run = fn () => match (\strval($type)) {
             DATABASE_TYPE_DELETE_DATABASE => $this->deleteDatabase($database, $dbForProject, $dbForDatabases),
             DATABASE_TYPE_DELETE_COLLECTION => $this->deleteCollection($database, $collection, $dbForProject, $dbForDatabases),
             DATABASE_TYPE_CREATE_ATTRIBUTE => $this->createAttribute($database, $collection, $document, $project, $dbForPlatform, $dbForProject, $queueForRealtime),
@@ -99,6 +100,35 @@ class Databases extends Action
             DATABASE_TYPE_DELETE_INDEX => $this->deleteIndex($database, $collection, $document, $project, $dbForPlatform, $dbForProject, $dbForDatabases, $queueForRealtime),
             default => throw new Exception('No database operation for type: ' . \strval($type)),
         };
+
+        // Schema changes read-modify-write a collection's metadata document, so
+        // concurrent jobs on the same collection clobber each other (a lost append
+        // leaves an index built against a missing attribute -> "attribute not
+        // found"). Serialize per collection, leaving distinct collections free to
+        // run in parallel. Relationship attributes mutate both the owning and the
+        // related collection's metadata, so lock both -- sorted, so two jobs on the
+        // same pair always acquire in the same order and cannot deadlock.
+        $scope = $dbForProject->getNamespace() . ':' . $database->getId();
+        $resources = $collection->isEmpty() ? [$scope] : [$scope . ':' . $collection->getId()];
+
+        if (
+            \in_array($type, [DATABASE_TYPE_CREATE_ATTRIBUTE, DATABASE_TYPE_DELETE_ATTRIBUTE], true)
+            && $document->getAttribute('type') === Database::VAR_RELATIONSHIP
+        ) {
+            $related = $document->getAttribute('options', [])['relatedCollection'] ?? '';
+            if ($related !== '') {
+                $resources[] = $scope . ':' . $related;
+            }
+        }
+
+        $resources = \array_values(\array_unique($resources));
+        \sort($resources);
+
+        if (\count($resources) === 1) {
+            $locks('database-schema:' . $resources[0], 600, $run, timeout: 120.0);
+        } else {
+            $locks('database-schema:' . $resources[0], 600, fn () => $locks('database-schema:' . $resources[1], 600, $run, timeout: 120.0), timeout: 120.0);
+        }
     }
 
     /**
